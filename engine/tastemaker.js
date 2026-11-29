@@ -170,6 +170,10 @@ const CFG = {
   focusMaxTracks: Number(process.env.FOCUS_MAX_TRACKS || 0),
   streamDurationMs: Number(process.env.STREAM_DURATION_SECONDS || 30) * 1000, // used only for the stream= hint
   // Newest-tracks discovery (/tracks/latest) — replaces the user feed in no-param mode
+  latestPages: Number(process.env.LATEST_PAGES || 4),                     // pages of /tracks/latest to scan (stops early once past the age window)
+  // Quality gate on the track owner (filters out bot/spam accounts)
+  requireVerified: process.env.REQUIRE_VERIFIED !== '0',                  // quality gate on/off (REQUIRE_VERIFIED=0 disables it)
+  qualityMinFollowers: Number(process.env.QUALITY_MIN_FOLLOWERS ?? 50),   // verified artists always pass; others need >= N followers
   latestLimit: Number(process.env.LATEST_LIMIT || 50),                    // newest tracks pulled from /tracks/latest
   exploreRetries: Number(process.env.EXPLORE_RETRIES || 4),                // attempts per cycle before the normal backoff kicks in
   exploreRetryWaitMs: Number(process.env.EXPLORE_RETRY_WAIT_SECONDS || 10) * 1000,
@@ -760,12 +764,20 @@ async function fetchFeed(userId, limit = CFG.feedLimit) {
 
 // Newest tracks from ALL users. Source: /v1/tracks/latest (all users, newest first, no genre needed).
 // On failure it waits and retries. The filter applies: younger than exploreMaxAgeMs, 0 favorites, 0 reposts, publicly streamable.
+function isQualityOwner(user) {
+  if (!user) return false;
+  if (!CFG.requireVerified) return true;
+  if (user.is_verified === true) return true;
+  return Number(user.follower_count || 0) >= CFG.qualityMinFollowers;
+}
+
 function pickFreshTracks(list) {
   const now = Date.now();
   const seen = new Map();
   for (const t of list) {
     if (t && t.id && !seen.has(String(t.id))) seen.set(String(t.id), t);
   }
+  let rejectedOwner = 0;
   const fresh = [...seen.values()].filter(t => {
     const created = Date.parse(t.created_at || '');
     if (!Number.isFinite(created)) return false;
@@ -773,17 +785,32 @@ function pickFreshTracks(list) {
     if (age < 0 || age > CFG.exploreMaxAgeMs) return false;       // too old, or scheduled for the future
     if (t.is_unlisted || t.is_delete || t.is_available === false) return false;
     if (t.is_stream_gated || t.stream_conditions) return false;   // premium / gated: can't be engaged normally
-    return Number(t.favorite_count || 0) === 0 && Number(t.repost_count || 0) === 0;
+    if (Number(t.favorite_count || 0) !== 0 || Number(t.repost_count || 0) !== 0) return false;
+    if (!isQualityOwner(t.user)) { rejectedOwner++; return false; }
+    return true;
   }).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-  return { unique: seen.size, fresh };
+  return { unique: seen.size, fresh, rejectedOwner };
 }
 
 const toTrack = t => ({ id: String(t.id), user: t.user || {}, title: t.title || '', created_at: t.created_at || null });
 
 async function fetchLatestTracks() {
-  const list = await audiusGet(`/v1/tracks/latest?limit=${CFG.latestLimit}&app_name=tastemaker`, 'latest tracks', CFG.feedTimeoutMs);
-  if (!Array.isArray(list)) throw new Error('unexpected /tracks/latest response');
-  return list;
+  const all = [];
+  for (let page = 0; page < CFG.latestPages; page++) {
+    let list;
+    try {
+      list = await audiusGet(`/v1/tracks/latest?limit=${CFG.latestLimit}&offset=${page * CFG.latestLimit}&app_name=tastemaker`, 'latest tracks', CFG.feedTimeoutMs);
+    } catch (e) {
+      if (page === 0) throw e;          // first page failing = real failure (caller waits and retries)
+      break;                            // later page failing: use what we have
+    }
+    if (!Array.isArray(list)) { if (page === 0) throw new Error('unexpected /tracks/latest response'); break; }
+    all.push(...list);
+    // newest-first: once a whole page is past the age window, older pages cannot qualify
+    const oldest = list.length ? Date.parse(list[list.length - 1].created_at || '') : NaN;
+    if (list.length < CFG.latestLimit || (Number.isFinite(oldest) && Date.now() - oldest > CFG.exploreMaxAgeMs)) break;
+  }
+  return all;
 }
 
 async function fetchExploreTracks() {
@@ -798,8 +825,9 @@ async function fetchExploreTracks() {
       await sleep(CFG.exploreRetryWaitMs * attempt);
     }
   }
-  const { unique, fresh } = pickFreshTracks(list);
-  log(`[*] Explore: ${unique} unique track(s) → ${fresh.length} under ${Math.round(CFG.exploreMaxAgeMs / 60000)}m old with no fav/repost.`);
+  const { unique, fresh, rejectedOwner } = pickFreshTracks(list);
+  log(`[*] Explore: ${unique} unique track(s) → ${fresh.length} qualify (under ${Math.round(CFG.exploreMaxAgeMs / 60000)}m old, no fav/repost` +
+      `${CFG.requireVerified ? `, verified or ${CFG.qualityMinFollowers}+ followers` : ''}); ${rejectedOwner} skipped (low-follower, unverified).`);
   return fresh.slice(0, CFG.exploreTrackCount).map(toTrack);
 }
 
