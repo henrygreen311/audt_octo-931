@@ -170,6 +170,8 @@ const CFG = {
   groupASize: Number(process.env.GROUP_A_SIZE || 5),
   groupATopMin: Number(process.env.GROUP_A_TOP_MIN || 5),
   previousWeekPerRun: Number(process.env.PREVIOUS_WEEK_STREAMS_PER_RUN || 100),
+  // Custom (tastemaker stream=) runs: streams per track per batch. A target is worked off in batches of this size.
+  batchSize: Math.max(1, Number(process.env.STREAM_BATCH_SIZE || 100)),
 };
 
 const TRACK_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
@@ -757,6 +759,33 @@ function countTracks(rows, ctx, runNumber) {
   return counts;
 }
 
+// Successful custom-run (tastemaker stream=) streams per track today, across ALL custom slots.
+// Includes streams that were played but could not be saved yet (PENDING), so a failed DB write
+// never causes a stream to be played twice.
+function countCustom(rows, ctx) {
+  const inCustom = n => Number.isInteger(n) && n >= CUSTOM_RUN_START && n < CUSTOM_RUN_END;
+  const counts = new Map();
+  for (const r of rows) {
+    const f = r.stream;
+    if (!isObj(f) || !sameWeek(f, ctx.weekStart) || !Array.isArray(f.runs)) continue;
+    for (const x of f.runs) {
+      if (x.date !== ctx.today || !inCustom(x.run_number)) continue;
+      for (const t of x.tracks || []) {
+        if (t.status !== 'success') continue;
+        const k = String(t.track_id);
+        counts.set(k, (counts.get(k) || 0) + (t.count || 1));
+      }
+    }
+  }
+  for (const p of PENDING) {
+    if (p && p.date === ctx.today && inCustom(p.run_number)) {
+      const k = String(p.track_id);
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+  }
+  return counts;
+}
+
 async function fetchTrendingList(limit = CFG.trendingLimit) {
   const url = `https://api.audius.co/v1/tracks/trending?time=week&limit=${limit}`;
   let lastErr;
@@ -809,7 +838,7 @@ async function processRun(sb, ctx, rows, rawTargets, { runNumber, batch, custom 
   if (custom) {
     // Custom runs: no trending logic — use rawTargets as-is.
     targets = rawTargets;
-    log(`[*] Custom stream run ${runNumber}${batch ? ' (resumed)' : ''}: ${targets.length} track(s), target ${targets[0].cap} stream(s) each.`);
+    log(`[*] Custom stream run ${runNumber}${batch ? ' (resumed)' : ''}: ${targets.length} track(s), batch of up to ${Math.max(...targets.map(t => t.cap))} stream(s) each.`);
   } else {
     // Scheduled runs: trending-aware target selection.
     const trendingTracks = await fetchTrendingList();
@@ -1076,8 +1105,18 @@ async function runStream({ now = new Date() } = {}) {
 }
 
 // runStreams (tastemaker integration): custom run numbers 100..199.
-//   runStreams({ tracks: [{ id, title }], target: 10000 })
-//   runStreams({ tracks: [...], target: 10000, excludeUser: 'user-id-to-exclude' })
+//   runStreams({ tracks: [{ id, title }], target: 5000 })
+//   runStreams({ tracks: [...], target: 5000, excludeUser: 'user-id-to-exclude' })
+//
+// The target is worked off in BATCHES of CFG.batchSize (default 100) streams per track. Each batch is one
+// custom run slot. Progress is always derived from the successful streams actually recorded, so:
+//   - completed streams are never repeated (a rerun resumes from the recorded total),
+//   - failed attempts simply stay in "remaining" and are retried by the next batch,
+//   - the loop continues automatically until every track reaches `target` (or no progress can be made).
+//
+// Returns { status, tracks: { [id]: { count, target, done } } }.
+//   status: COMPLETED (all tracks reached target) | ALREADY_COMPLETED (nothing was left to do) |
+//           INCOMPLETE (stopped early; a later run resumes) | LOCKED
 async function runStreams({ tracks, target, excludeUser = null, now = new Date() } = {}) {
   if (!Number.isInteger(target) || target <= 0) {
     throw new Error(`runStreams: target must be a positive integer (got ${target})`);
@@ -1090,19 +1129,13 @@ async function runStreams({ tracks, target, excludeUser = null, now = new Date()
   const sb = connectSupabase();
   PENDING = loadPending();
 
-  const rawTargets = tracks.map(t => ({
-    id: String(t.id),
-    key: String(t.id),
-    address: t.address || null,
-    handle: t.handle || null,
-    date: ctx.today,
-    day: ctx.dayName,
-    cap: target,
-    maxPerRun: target,
-    source: 'custom',
-  }));
+  const meta = new Map();
+  for (const t of tracks) if (!meta.has(String(t.id))) meta.set(String(t.id), t);
+  const ids = [...meta.keys()];
+  const batchSize = CFG.batchSize;
+  const maxBatches = Math.ceil(target / batchSize) * 3 + 5;   // safety net against endless loops
 
-  log(`[*] runStreams: ${rawTargets.length} track(s), target ${target} stream(s) per track (total ${rawTargets.length * target}).`);
+  log(`[*] runStreams: ${ids.length} track(s), target ${target} stream(s) per track (total ${ids.length * target}), batches of ${batchSize}.`);
 
   const lock = await acquireLock(sb, ctx);
   if (!lock) return { status: 'LOCKED' };
@@ -1110,39 +1143,99 @@ async function runStreams({ tracks, target, excludeUser = null, now = new Date()
   LOCK_LOST = null;
   const stopHeartbeat = startHeartbeat(sb, ctx);
 
+  const summarize = done => ({
+    tracks: Object.fromEntries(ids.map(id => {
+      const count = done.get(id) || 0;
+      return [id, { count, target, done: count >= target }];
+    })),
+  });
+
   try {
-    await flushPending(sb, ctx);
-    const rows = await fetchRows(sb);
-    const coord = normalizeStream(rows.find(r => r.address === TARGET_ADDRESS).stream, ctx.weekStart);
-    const slot = nextCustomRunNumber(coord, ctx.today);
-    if (!slot) {
-      log('[*] runStreams: no free custom run slot today (100..199 all used).');
-      return { status: 'ALREADY_COMPLETED' };
-    }
+    let batches = 0;
+    let stalls = 0;
+    let lastTotal = null;
 
-    const runDone = countTracks(rows, ctx, slot.runNumber);
-    let anyNeed = false;
-    for (const t of rawTargets) {
-      if ((runDone.get(t.key) || 0) < target) { anyNeed = true; break; }
-    }
-    if (!anyNeed) {
-      log(`[*] runStreams: all tracks already at ${target} in run ${slot.runNumber}.`);
-      await updateStream(sb, TARGET_ADDRESS, ctx.weekStart, h => {
-        if (!h.batches) h.batches = [];
-        const b = h.batches.find(x => x.date === ctx.today && x.run_number === slot.runNumber);
-        if (b && b.done) return false;
-        if (b) b.done = true; else h.batches.push({ date: ctx.today, run_number: slot.runNumber, done: true });
-        return true;
+    for (;;) {
+      await flushPending(sb, ctx);
+      const rows = await fetchRows(sb);
+      const done = countCustom(rows, ctx);
+      const total = ids.reduce((n, id) => n + Math.min(target, done.get(id) || 0), 0);
+      const open = ids.filter(id => (done.get(id) || 0) < target);
+
+      if (!open.length) {
+        log(`[*] runStreams: all ${ids.length} track(s) reached ${target} streams${batches ? ` after ${batches} batch(es)` : ' (nothing left to do)'}.`);
+        return { status: batches ? 'COMPLETED' : 'ALREADY_COMPLETED', ...summarize(done) };
+      }
+
+      if (lastTotal !== null) {
+        stalls = total > lastTotal ? 0 : stalls + 1;
+        if (stalls >= 2) {
+          log(`[!] runStreams: no progress in ${stalls} batch(es) in a row; stopping. A later run resumes the remaining streams.`);
+          return { status: 'INCOMPLETE', ...summarize(done) };
+        }
+      }
+      lastTotal = total;
+
+      if (batches >= maxBatches) {
+        log(`[!] runStreams: batch limit (${maxBatches}) reached; stopping. A later run resumes.`);
+        return { status: 'INCOMPLETE', ...summarize(done) };
+      }
+
+      const coord = normalizeStream(rows.find(r => r.address === TARGET_ADDRESS).stream, ctx.weekStart);
+      const slot = nextCustomRunNumber(coord, ctx.today);
+      if (!slot) {
+        log('[!] runStreams: no free custom run slot today (100..199 all used).');
+        return { status: 'INCOMPLETE', ...summarize(done) };
+      }
+
+      // This batch's per-track allowance: at most batchSize in this slot, never more than what is still missing.
+      const slotDone = countTracks(rows, ctx, slot.runNumber);
+      const targets = [];
+      for (const id of open) {
+        const inSlot = slotDone.get(id) || 0;
+        const cap = Math.min(batchSize, inSlot + (target - (done.get(id) || 0)));
+        if (cap <= inSlot) continue;                       // this slot is already full for the track
+        const t = meta.get(id);
+        targets.push({
+          id, key: id, address: t.address || null, handle: t.handle || null,
+          date: ctx.today, day: ctx.dayName, cap, maxPerRun: cap, source: 'custom',
+        });
+      }
+
+      batches++;
+
+      if (!targets.length) {
+        // Every open track already has a full batch in this (unclosed) slot: close it and move to the next slot.
+        await updateStream(sb, TARGET_ADDRESS, ctx.weekStart, h => {
+          if (!h.batches) h.batches = [];
+          const b = h.batches.find(x => x.date === ctx.today && x.run_number === slot.runNumber);
+          if (b && b.done) return false;
+          if (b) b.done = true; else h.batches.push({ date: ctx.today, run_number: slot.runNumber, done: true });
+          return true;
+        });
+        lastTotal = null;                                  // closing a slot is not a stalled batch
+        continue;
+      }
+
+      log(`[*] runStreams batch ${batches}: slot ${slot.runNumber}, ${targets.length}/${ids.length} track(s) still open, up to ${batchSize} each. ` +
+          ids.map(id => `${id.slice(0, 6)} ${Math.min(target, done.get(id) || 0)}/${target}`).join(' | '));
+
+      const res = await processRun(sb, ctx, rows, targets, {
+        runNumber: slot.runNumber,
+        batch: slot.batch,
+        custom: true,
+        excludeUser,
       });
-      return { status: 'ALREADY_COMPLETED' };
-    }
 
-    return await processRun(sb, ctx, rows, rawTargets, {
-      runNumber: slot.runNumber,
-      batch: slot.batch,
-      custom: true,
-      excludeUser,
-    });
+      if (res.status !== 'COMPLETED') {
+        // Stopped early (too many failures / time limit): the slot stays open and the next run resumes it.
+        await flushPending(sb, ctx);
+        const after = countCustom(await fetchRows(sb), ctx);
+        return { status: 'INCOMPLETE', ...summarize(after) };
+      }
+      // Slot closed: loop to re-read the recorded totals. Failed attempts are not counted, so
+      // only the streams still missing are attempted in the next batch.
+    }
   } finally {
     stopHeartbeat();
     HELD_LOCK = null;
