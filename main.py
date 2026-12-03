@@ -41,6 +41,7 @@ PIPELINE = [
     ("favorite.js", True),
     ("repost.js", True),
     ("comment.js", True),
+    ("social.con.js", True),
 ]
 
 async def stream_reader(stream, is_stderr=False, silent=False, prefix=""):
