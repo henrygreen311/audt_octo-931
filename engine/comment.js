@@ -105,7 +105,7 @@ const CFG = {
   timezone: process.env.RESET_TIMEZONE || 'America/Los_Angeles',
   resetHour: Number(process.env.RESET_HOUR ?? 12),
   dayTimezone: process.env.DAY_TIMEZONE || 'Africa/Lagos',
-  dailyPerTrack: Number(process.env.DAILY_COMMENTS_PER_TRACK || 50),
+  dailyPerTrack: Number(process.env.DAILY_COMMENTS_PER_TRACK || 10),
   runsPerDay: 2,
   lockTtlMs: Number(process.env.LOCK_TTL_MINUTES || 120) * 60000,
   lockStaleMs: Number(process.env.LOCK_STALE_SECONDS || 120) * 1000,
